@@ -2279,6 +2279,15 @@ int Rserve_prepare_child(args_t *args) {
 			setsockopt(args->s, IPPROTO_TCP, TCP_NODELAY, (const char*) &opt, sizeof(opt));
 		}
 #endif
+#ifdef SO_NOSIGPIPE
+		/* a client that is gone must not end the server: R turns SIGPIPE
+		   into an error, which is fatal outside of an evaluation (see also
+		   server_send) */
+		{
+			int opt = 1;
+			setsockopt(args->s, SOL_SOCKET, SO_NOSIGPIPE, (const char*) &opt, sizeof(opt));
+		}
+#endif
 		/* there is no other process to keep the privileges, so they are
 		   dropped here for good */
 		performConfig(SU_CLIENT);
@@ -3267,6 +3276,10 @@ ssize_t server_recv(args_t *arg, void *buf, size_t len) {
 }
 
 ssize_t server_send(args_t *arg, const void *buf, size_t len) {
+#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+	if (!use_fork) /* see Rserve_prepare_child */
+		return send(arg->s, buf, len, MSG_NOSIGNAL);
+#endif
 	return send(arg->s, buf, len, 0);
 }
 

@@ -65,11 +65,25 @@ run <- function(setting, port) {
     }
     p <- pids()
 
+    ## clients that are gone before the server answers (fewer at a time than
+    ## the server's queue of connections holds)
+    served <- 0L
+    for (round in 1:10) {
+        for (i in 1:10) close(connect())
+        con <- connect()
+        served <- served + (length(readBin(con, "raw", 16L)) == 16L)
+        close(con)
+        if (!alive(server)) break
+    }
+    check(paste0(setting, ": connections are served after clients that left at once"),
+          served == 10L)
+    unlink(f("pids"))
+
     file.create(f("busy"))
     con <- connect()
-    wait_for(function() length(pids()) == 3L)
+    wait_for(function() length(pids()) == 1L)
     Sys.sleep(0.3)
-    tools::pskill(pids()[3L], tools::SIGINT)
+    tools::pskill(pids()[1L], tools::SIGINT)
     check(paste0(setting, ": SIGINT interrupts R during a connection"),
           wait_for(function() file.exists(f("interrupted"))))
     check(paste0(setting, ": the server is still running"), alive(server))
