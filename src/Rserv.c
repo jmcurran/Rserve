@@ -326,6 +326,14 @@ static SOCKET csock = -1;
 
 static pid_t parentPID = -1;
 
+/* fork a process for each connection (the "fork" setting; only where
+   compiled in, see FORKED). If disabled, connections are served one at a
+   time by the server process itself. */
+static int use_fork = 1;
+/* set if the server's signal handlers were removed to serve a connection in
+   the server process (fork disable), see connection_served() */
+static int handlers_suspended = 0;
+
 int is_child = 0;       /* 0 for parent (master), 1 for children */
 static int tag_argv = 0;/* tag the ARGV with client/server IDs */
 static char *pidfile = 0;/* if set by configuration generate pid file */
@@ -1597,6 +1605,11 @@ static int setConfig(const char *c, const char *p) {
 		enable_oob = conf_is_true(p);
 		return 1;
 	}
+	/* note: "fork here" is handled in loadConfig() */
+	if (!strcmp(c,"fork")) {
+		use_fork = conf_is_true(p);
+		return 1;
+	}
 	if (!strcmp(c,"fileio")) {
 		allowIO = conf_is_true(p);
 		return 1;
@@ -2245,6 +2258,7 @@ int RS_fork(args_t *arg) {
 
 void finishBackgroundServerLoop(void);
 static void restore_signal_handlers(void); /* forward decl */
+static void suspend_signal_handlers(void); /* forward decl */
 
 /* return 0 if the child was prepared. Returns the result of fork() is forked and this is the parent */
 int Rserve_prepare_child(args_t *args) {
@@ -2255,6 +2269,23 @@ int Rserve_prepare_child(args_t *args) {
 
 	if (is_child) return 0; /* this is a no-op if we are already a child
 							   FIXME: thould this be an error ? */
+
+	if (!use_fork) { /* serve the connection in this process */
+		/* as in a child: SIGINT interrupts R instead of stopping the server */
+		suspend_signal_handlers();
+#ifdef CAN_TCP_NODELAY
+		{
+			int opt = 1;
+			setsockopt(args->s, IPPROTO_TCP, TCP_NODELAY, (const char*) &opt, sizeof(opt));
+		}
+#endif
+		/* there is no other process to keep the privileges, so they are
+		   dropped here for good */
+		performConfig(SU_CLIENT);
+		authkey_req = 0;
+		self_args = args;
+		return 0;
+	}
 
     if ((lastChild = RS_fork(args)) != 0) { /* parent/master part */
 		int forkErrno = errno; //grab errno close to source before it can be changed by other failures
@@ -3114,7 +3145,7 @@ void Rserve_OCAP_connected(void *thp) {
 		PROTECT(oc);
 
 		/* enable I/O forwarding only *after* oc.init to make forking easier (no threads to deal with) */
-		if (forward_std && enable_oob) {
+		if (forward_std && enable_oob && std_fw_fd < 1) { /* once per process */
 			if (!(std_fw_fd = ioc_setup()))
 				ulog("WARNING: failed to setup stdio forwarding");
 #ifdef unix
@@ -3175,6 +3206,7 @@ void Rserve_OCAP_connected(void *thp) {
 	Rserve_cleanup();
 	if (uses_tls) close_tls(args);
 	free_qap_runtime(rt);
+	oob_allowed = 0; /* the process may live on (fork disable) */
 }
 
 static int   compute_fd = -1;
@@ -4402,9 +4434,11 @@ void Rserve_QAP1_connected(void *thp) {
 			free(sendbuf); free(sfbuf); free(buf);
 			free(a);
 #ifdef FORKED
-			if (parentPID > 0)
-				kill(parentPID, SIGTERM);
-			exit(0);
+			if (is_child) {
+				if (parentPID > 0)
+					kill(parentPID, SIGTERM);
+				exit(0);
+			}
 #endif
 			return;
 		}
@@ -4931,8 +4965,9 @@ void Rserve_QAP1_connected(void *thp) {
     printf("done.\n");
 #endif
 #ifdef FORKED
-    /* we should not return to the main loop, but terminate instead */
-    exit(0);
+    /* a child should not return to the main loop, but terminate instead */
+	if (is_child)
+		exit(0);
 #endif
 }
 
@@ -4967,10 +5002,31 @@ static void restore_signal_handlers(void) {
 		old_INT = sig_not_set;
 	}
 }
+
+/* remove the server's handlers while it serves a connection itself */
+static void suspend_signal_handlers(void) {
+	if (old_INT != sig_not_set) {
+		restore_signal_handlers();
+		handlers_suspended = 1;
+	}
+}
+
+/* after a connection was served: if it was served by the server process
+   itself, put the server's signal handlers back */
+static void connection_served(void) {
+	if (handlers_suspended) {
+		handlers_suspended = 0;
+		setup_signal_handlers();
+	}
+}
 #else
 static void setup_signal_handlers(void) {
 }
 static void restore_signal_handlers(void) {
+}
+static void suspend_signal_handlers(void) {
+}
+static void connection_served(void) {
 }
 #endif
 
@@ -5048,6 +5104,7 @@ static void handle_server_event(void *which) {
 	srv->connected(sa);
 	if (is_child) /* a child may not return */
 		exit(0);
+	connection_served();
 	{ /* if there was an actual connection, offer to run .Rserve.served */
 		SEXP fun, fsym = install(".Rserve.served");
 		int evalErr = 0;
@@ -5188,6 +5245,7 @@ void serverLoop(void) {
 							if (is_child)
 								exit(2);
 #endif
+							connection_served();
 						} else {
 #ifdef RSERV_DEBUG
 							printf("INFO: peer is not on allowed IP list, closing connection\n");
@@ -5203,6 +5261,7 @@ void serverLoop(void) {
 						succ = 1;
 						if (is_child) /* same as above */
 							exit(2);
+						connection_served();
 					}
 #ifdef Win32
 				}

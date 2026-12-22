@@ -8,6 +8,16 @@ NOTE: Rserve 1.8 series has many new features, but it has also removed
       know what it means, just ignore this note.
 
 1.8-20	(under development)
+    o	New configuration setting "fork" (default "enable", unix only).
+	With "fork disable" the server does not fork a process for each
+	connection, but serves connections one at a time itself, as it
+	does on Windows. The workspace is therefore shared by
+	consecutive connections, and with "su client" the privileges
+	are dropped for good by the first one. It is intended for a
+	server started by and for a single client, in particular on
+	macOS, where system frameworks used by R (Quartz, Core Text:
+	png(), systemfonts, ragg) crash in a forked process.
+
     o	qap_encode: fixed the storage size estimate of length-1 raw
 	and logical vectors in QAP encoding which was 4 bytes short.
 
